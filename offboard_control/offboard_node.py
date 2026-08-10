@@ -6,6 +6,7 @@ import math
 
 from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleLocalPosition,TimesyncStatus
 from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import Bool
 
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 
@@ -26,10 +27,15 @@ class OffboardControl(Node):
         #self.attitude_setpoint_pub = self.create_publisher(VehicleAttitudeSetpoint,'/fmu/in/trajectory_setpoint',qos_profile)
 
         self.create_subscription(TimesyncStatus,"/fmu/out/timesync_status",self.time_update,10)
+        self.create_subscription(PoseStamped,"/target_pose_pose",self.target_point_listener,qos_profile)
+        #self.create_subscription(PoseStamped,"/new_target",self.target_point_listener,qos_profile)
+        self.create_subscription(Bool,"/boundry_check",self.trigger_command,qos_profile)
+        self.create_subscription(Bool,"/connection_fail_status",self.connection_failed,qos_profile)
         self.vehicle_command_pub = self.create_publisher(VehicleCommand,'/fmu/in/vehicle_command',qos_profile)
         
         # Timer at 10Hz
         self.timer = self.create_timer(0.02, self.timer_callback)
+        self.flight_status = self.create_timer(0.02, self.fly_status)
 
         self.get_logger().info("Offboard control node started")
         self.time = self.get_clock().now().nanoseconds // 1000
@@ -56,6 +62,11 @@ class OffboardControl(Node):
         self.x =0.0
         self.y =0.0
         self.z =0.0
+        self.timestamp=0
+        self.key=''
+        self.target_set_point_x=0.0
+        self.target_set_point_y=0.0
+        self.target_set_point_z=-0.5
 
         #constants
         self.altitude=-0.5
@@ -70,14 +81,43 @@ class OffboardControl(Node):
         self.path2=False
         self.target_point_follower=False
         self.hold=False
+        self.emergency_landing_request = False
+        self.mocap_connection_failed = False
         threading.Thread(target=self.keyboard_listener,daemon=True).start()
 
     def keyboard_listener(self):
         print('keyboard listner started')
         while rclpy.ok():
-            key=input()
-            print(f'command recieved = {key}')
-            if key=='l':
+            self.key=input()
+            print(f'command recieved = {self.key}')
+
+
+    def time_update(self,msg):
+        self.timestamp=msg.timestamp
+
+    def connection_failed(self,msg):
+        self.mocap_connection_failed=msg.data
+
+    def trigger_command(self, msg):
+        self.emergency_landing_request=msg.data
+        if self.emergency_landing_request:
+            self.get_logger().info("Drone is out of bound")
+        else:
+            #self.get_logger().info("Drone is in bound")
+            pass
+
+    def fly_status(self):
+        if self.emergency_landing_request or self.mocap_connection_failed:
+            self.land_request=True
+            self.ready2hover=False
+            self.disarm=False
+            self.path1=False
+            self.path2=False
+            self.target_point_follower=False
+            self.hold=False
+            print(f'emergency landing requested out of bound{self.emergency_landing_request}, connection {self.mocap_connection_failed}')
+        else:
+            if self.key=='l':
                 self.land_request=True
                 self.ready2hover=False
                 self.disarm=False
@@ -85,8 +125,8 @@ class OffboardControl(Node):
                 self.path2=False
                 self.target_point_follower=False
                 self.hold=False
-                print('emergency landing requested')
-            if key=='d':
+                print('GS landing requested')
+            if self.key=='d':
                 self.land_request=False
                 self.ready2hover=False
                 self.disarm=True
@@ -95,7 +135,7 @@ class OffboardControl(Node):
                 self.hold=False
                 self.target_point_follower=False
                             
-            if key=='h':
+            if self.key=='h':
                 self.land_request=False
                 self.ready2hover=False
                 self.disarm=False
@@ -106,7 +146,7 @@ class OffboardControl(Node):
                 self.x =self.curr_x
                 self.y =self.curr_y
                 self.z =self.curr_z
-            if key=='1':
+            if self.key=='1':
                 print("straigh path trigger")
                 self.land_request=False
                 self.ready2hover=False
@@ -115,7 +155,8 @@ class OffboardControl(Node):
                 self.path2=False
                 self.hold=False
                 self.target_point_follower=False
-            if key=='2':
+                self.key=''
+            if self.key=='2':
                 print("circular path trigger")
                 self.land_request=False
                 self.ready2hover=False
@@ -124,7 +165,8 @@ class OffboardControl(Node):
                 self.path1=False
                 self.hold=False
                 self.target_point_follower=False
-            if key=='3':
+                self.key=''
+            if self.key=='3':
                 self.land_request=False
                 self.ready2hover=False
                 self.disarm=False
@@ -132,14 +174,12 @@ class OffboardControl(Node):
                 self.path1=False
                 self.hold=False
                 self.target_point_follower=True
-
-    def time_update(self,msg):
-        self.timestamp=msg.timestamp
-    
+                self.key=''
 
     def target_point_listener(self,msg):
-        self.target_set_point_x=msg[0]
-        self.target_set_point_y=msg[1]
+        self.target_set_point_x=msg.pose.position.x
+        self.target_set_point_y=msg.pose.position.y
+        self.target_set_point_z=msg.pose.position.z
 
     def curr_pose(self, msg):
         self.curr_x = msg.x
@@ -184,16 +224,15 @@ class OffboardControl(Node):
 
         elif self.land_request:
             self.publish_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND)
-            print(f"now landing {self.offboard_setpoint_counter}")
-        
         elif self.disarm:
             self.publish_vehicle_command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM,param1=0.0)
         elif self.target_point_follower:
-            self.target_point(self.altitude)
+            self.target_point()
         elif self.hold:
             self.hover(self.x,self.y,self.z)
     def hover(self,x,y,z):
         msg = TrajectorySetpoint()
+        msg.timestamp = self.timestamp
         msg.position = [x,y,z]
         msg.yaw=0.0
         self.trajectory_setpoint_pub.publish(msg)
@@ -203,16 +242,20 @@ class OffboardControl(Node):
         angle = self.path_counter_straight*0.02
         x = self.distance*math.sin(angle)
         msg = TrajectorySetpoint()
+        msg.timestamp = self.timestamp
         msg.position = [x,0.0,z]
         msg.yaw=0.0
         self.trajectory_setpoint_pub.publish(msg)
 
-    def target_point(self, z):
+    def target_point(self):
         
         x = self.target_set_point_x
         y = self.target_set_point_y
+        z = self.target_set_point_z
+
 
         msg = TrajectorySetpoint()
+        msg.timestamp = self.timestamp
         msg.position = [x,y,z]
         
         self.trajectory_setpoint_pub.publish(msg)
@@ -224,6 +267,7 @@ class OffboardControl(Node):
         y=self.radius*math.sin(angle)
 
         msg = TrajectorySetpoint()
+        msg.timestamp = self.timestamp
         msg.position=[x,y,z]
         #vx = -R*math.sin(angle)
         #vy = R*math.cos(angle)
@@ -235,8 +279,8 @@ class OffboardControl(Node):
 
         msg = OffboardControlMode()
 
-        # msg.timestamp = self.timestamp
-        msg.timestamp =self.get_clock().now().nanoseconds // 1000
+        msg.timestamp = self.timestamp
+        #msg.timestamp =self.get_clock().now().nanoseconds // 1000
 
         msg.position = True
         msg.velocity = False
@@ -250,7 +294,8 @@ class OffboardControl(Node):
 
         msg = TrajectorySetpoint()
 
-        msg.timestamp =self.get_clock().now().nanoseconds // 1000
+        msg.timestamp = self.timestamp
+        #msg.timestamp =self.get_clock().now().nanoseconds // 1000
 
         # Position setpoint
         msg.position = [0.0, 0.0, -0.5]
